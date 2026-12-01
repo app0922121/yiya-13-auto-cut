@@ -43,4 +43,4 @@ python3 -I scripts/test_autocut.py                   # 29 条测试
 ronaldtsecf/reel-auto-cut（MIT）、QQTangBa/cangshu-koubo-video-skills（Apache-2.0）、browser-use/video-use（MIT）、joeseesun/qiaomu-cut-skill（MIT），以及 ChatCut 的公开教程。详见 `references/cut-rules.md` §5。
 
 ## 许可
-暂未附开源许可证：版权归作者所有，可以阅读和个人试用；如需其他用途，请先联系作者。
+MIT，见 `LICENSE`。只覆盖本仓库的代码和文档；课程讲稿不在本仓库里，也不在许可范围内。
