@@ -362,5 +362,13 @@ class AudioOnlyTest(unittest.TestCase):
         self.assertIsNone(autocut.vstream(info))  # 纯音频出音频，不是 mp4 视频
 
 
+class VersionNumberTest(unittest.TestCase):
+    def test_next_version_is_max_plus_one_after_deletes(self):
+        d = tempfile.mkdtemp()
+        for f in ("cut_v1.mp4", "cut_v5.m4a", "cut_v3.ranges.json"):
+            open(os.path.join(d, f), "w").close()
+        self.assertEqual(autocut.next_version(d), 6)  # 学员删了 v2–v4 也不会重号成 v2
+
+
 if __name__ == "__main__":
     unittest.main()

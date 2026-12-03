@@ -447,7 +447,7 @@ def undo(work, numbers):
 
 # ---------- render ----------
 def next_version(work):
-    return next(n for n in range(1, 100000) if not cut_file(work, n))
+    return 1 + max([int(m.group(1)) for f in os.listdir(work) for m in [re.match(r"cut_v(\d+)\.", f)] if m] or [0])  # 最大号＋1：删了旧版也不重号
 
 
 def inside(ph, rngs, edge=0.35):
