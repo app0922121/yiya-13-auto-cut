@@ -3,7 +3,8 @@
 
   python3 -I autocut.py transcribe <视频> --out <工作目录> [--model apple|<ggml模型路径>]
   python3 -I autocut.py analyze   <工作目录>                 # 出 candidates.json/.md 和默认 decisions.json
-  python3 -I autocut.py render    <工作目录> [--speed 1.2]    # 按 decisions.json 出 cut_vN.mp4、removed_vN.mp4、report_vN.md
+  python3 -I autocut.py render    <工作目录> [--speed 1.2] [--audio-format m4a|wav|mp3]
+        # 按 decisions.json 出 cut_vN、removed_vN、report_vN.md；视频出 .mp4，纯音频出音频（默认 .m4a，剪点 15ms 交叉淡化）
   python3 -I autocut.py check     <工作目录> [--version N]    # 成片再识别：该留的句子都在吗、还有重说吗、音画长度
   python3 -I autocut.py undo      <工作目录> 3 [5 ...]        # 学员说「第 3 条别删」：按报告编号恢复，语气词记进保留词表
 
@@ -21,7 +22,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from avsync import sync_check  # noqa: E402
+from avsync import audio_cut, sync_check  # noqa: E402
 
 PUNCT_END = set("。？！?!")
 PUNCT_ALL = set("，,。？！?!、；;：:…")
@@ -42,6 +43,7 @@ PAUSE_TARGET = 0.40    # 原本不超过约 0.4 秒的自然停顿原样保留
 LEAD, TAIL = 0.12, 0.20  # 更长的停顿压到 开口前 0.12 + 说完后 0.20 ≈ 0.32 秒（不删光，也不吃字）
 VOICED_MIN = 0.15      # 两句之间有超过此长度的声音却没识别出字：不压，请学员听
 FADE = 0.03
+EXTS = ("mp4", "m4a", "wav", "mp3")  # 成片可能的扩展名：视频 mp4，纯音频按 --audio-format
 REEL_GAP = 0.4         # 「剪掉的部分」合集里每条之间的黑场
 LABEL_FAILS = []       # 本次合集里没烧上编号的条目（报告里如实写）
 FPS_STEPS = [24000 / 1001, 24, 25, 30000 / 1001, 30, 50, 60000 / 1001, 60]  # 含 23.976/29.97/59.94，不把 NTSC 片改成整数帧率
@@ -71,7 +73,7 @@ def sha(path):
 
 def probe(path):
     out = run(["ffprobe", "-v", "error", "-show_entries",
-               "stream=codec_type,start_time,duration,avg_frame_rate,width,height,color_transfer:format=duration",
+               "stream=codec_type,start_time,duration,avg_frame_rate,width,height,color_transfer,channels:format=duration",
                "-of", "json", path])
     if out.returncode:
         die(f"读不了这个文件：{path}", "后面所有步骤都做不了", "确认路径对、文件是视频或音频（mp4/mov/m4a/wav）")
@@ -146,6 +148,8 @@ def transcribe(video, out_dir, model="apple"):
     raw = os.path.join(out_dir, "words.raw.jsonl")
     lang = ["--language", "zh_CN"] if model == "apple" else ["--language", "zh"]
     r = run(["auto-editor", "whisper", src, model] + lang + ["--format", "json", "--split-words", "-o", raw])
+    if (r.returncode or not os.path.exists(raw)) and model == "apple":
+        r = whisper_chunked(src, raw, lang, float(info["format"]["duration"]), warn)  # 整条崩了就分段认
     if r.returncode or not os.path.exists(raw):
         die(f"语音识别失败（{(r.stderr or r.stdout).strip()[-160:]}）", "没有逐字时间，没法判断剪哪里",
             "苹果识别需要 macOS 26；旧系统下载一个 whisper 模型后加 `--model 模型路径`，或改用手机版做法")
@@ -169,6 +173,40 @@ def transcribe(video, out_dir, model="apple"):
     json.dump({"meta": meta, "words": words}, open(os.path.join(out_dir, "words.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
     return meta, words
+
+
+def whisper_chunked(src, raw, lang, dur, warn, chunk=60.0):
+    """auto-editor 31.10 的苹果识别对某些声音会整条崩溃（SIGTRAP，换内容就好；2026-12 播客实测）：
+    在静音处切成约 chunk 秒一段分别认，某段崩了换静音门槛重试、再不行对半切；最后仍崩的段保留崩前认出的字并提醒。"""
+    sil = silences(src, min_d=0.3)
+    cuts, t = [0.0], chunk
+    while t < dur - 10:
+        near = [(a + b) / 2 for a, b in sil if abs((a + b) / 2 - t) < chunk / 3 and b < dur]
+        cuts.append(min(near, key=lambda x: abs(x - t)) if near else t)
+        t = cuts[-1] + chunk
+    todo, out = [[a, b] for a, b in zip(cuts, cuts[1:] + [dur])], []
+    while todo:
+        a, b = todo.pop(0)
+        part, best = raw + ".part.wav", []
+        run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{a:.3f}", "-i", src, "-t", f"{b - a:.3f}", "-vn",
+             "-ac", "1", "-ar", "48000", part])
+        for th in ("0.04", "0.02", "0.03", "0.01"):
+            os.path.exists(raw + ".part") and os.remove(raw + ".part")
+            r = run(["auto-editor", "whisper", part, "apple"] + lang + ["--format", "json", "--split-words", "-t", th, "-o", raw + ".part"])
+            got = [json.loads(x) for x in open(raw + ".part", encoding="utf-8") if x.strip()] if os.path.exists(raw + ".part") else []
+            best = got if len(got) > len(best) or not r.returncode else best
+            if not r.returncode:
+                break
+        if r.returncode and b - a > 20:
+            todo[:0] = [[a, (a + b) / 2], [(a + b) / 2, b]]
+            continue
+        if r.returncode:
+            warn.append(f"第 {a:.0f}–{b:.0f} 秒识别器崩溃，只认出一部分：这一段的判断不全，请重点听")
+        out += [{**w, "start": w["start"] + a * 1000, "end": w["end"] + a * 1000} for w in best]
+    [os.remove(f) for f in (raw + ".part", raw + ".part.wav") if os.path.exists(f)]
+    with open(raw, "w", encoding="utf-8") as f:
+        f.write("".join(json.dumps(w, ensure_ascii=False) + "\n" for w in out))
+    return subprocess.CompletedProcess([], 0, "", "")
 
 
 # ---------- analyze ----------
@@ -409,10 +447,17 @@ def undo(work, numbers):
 
 # ---------- render ----------
 def next_version(work):
-    n = 1
-    while os.path.exists(os.path.join(work, f"cut_v{n}.mp4")):
-        n += 1
-    return n
+    return next(n for n in range(1, 100000) if not cut_file(work, n))
+
+
+def inside(ph, rngs, edge=0.35):
+    """整句（前后再各留 edge 秒）都落在同一个保留区间里的句子：声音原样拷贝，剪辑吃不掉它；
+    回查时这类句子听写不一样只算识别前后不一致（真人素材常见），不当「该留的不见了」。"""
+    return {p["id"] for p in ph if any(a <= p["s"] - edge and p["e"] + edge <= b for a, b in rngs)}
+
+
+def cut_file(work, n):
+    return next((os.path.join(work, f"cut_v{n}.{x}") for x in EXTS if os.path.exists(os.path.join(work, f"cut_v{n}.{x}"))), None)
 
 
 def snap(rngs, sil, lead=LEAD, tail=TAIL):
@@ -560,7 +605,7 @@ def ffmpeg_cut(src, rngs, out, has_video, speed=1.0, fps=30, gap=0.0, size=None,
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def render(work, speed=None):
+def render(work, speed=None, audio_format=None):
     work = os.path.abspath(work)
     LABEL_FAILS.clear()
     cand = json.load(open(os.path.join(work, "candidates.json"), encoding="utf-8"))
@@ -595,26 +640,35 @@ def render(work, speed=None):
     if v:
         rngs = frame_align(rngs, fps)
     n = next_version(work)
-    out = os.path.join(work, f"cut_v{n}.mp4")
+    ext = "mp4" if v else (audio_format or "m4a")  # 纯音频进、音频出
+    out = os.path.join(work, f"cut_v{n}.{ext}")
     json.dump({"ranges": rngs, "fps": fps, "speed": speed}, open(os.path.join(work, f"cut_v{n}.ranges.json"), "w"))
     json.dump(dec, open(os.path.join(work, f"decisions_v{n}.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)  # 这一版按什么剪的，留档
     if os.path.abspath(out) == os.path.abspath(src):
         die("输出路径和原片相同", "会覆盖原片", "换一个工作目录")
     # 先验声、后出片：只渲声音 → 重新听写 → 该留的在不在、还有没有重说；不过关就不出画面
     proof_audio = os.path.join(work, f"proof_v{n}.m4a")
-    ffmpeg_cut(src, rngs, proof_audio, False, 1.0, fps)
+    if v:
+        ffmpeg_cut(src, rngs, proof_audio, False, 1.0, fps)
+    else:
+        audio_cut(src, rngs, proof_audio)
     _, pw = transcribe(proof_audio, os.path.join(work, f"proof_v{n}"), meta.get("model", "apple"))
-    proof = {"version": n, **scan(cand, drop, pw, dec.get("keep_repeats", [])), "source_sha256": meta["sha256"], "plan_sha": dec.get("plan_sha"),
+    proof = {"version": n, **scan(cand, drop | inside(ph, rngs) | set(dec.get("heard_ok", [])), pw, dec.get("keep_repeats", [])), "source_sha256": meta["sha256"], "plan_sha": dec.get("plan_sha"),
              "decisions_sha256": sha(os.path.join(work, "decisions.json")), "proof_audio_sha256": sha(proof_audio)}
+    proof["length_diff"] = round(abs(float(probe(proof_audio)["format"]["duration"]) - sum(y - x for x, y in rngs)), 3)  # 兜底：区间里的内容整段都在
+    proof["pass"] = proof["pass"] and proof["length_diff"] <= 0.1
     json.dump(proof, open(os.path.join(work, f"proof_v{n}.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     if not proof["pass"]:
         lines = [f"该留的这句听写里找不到：「{t}」" for t in proof["kept_but_missing"]] + \
-                [f"还有重说：{' / '.join(g)}" for g in proof["leftover_retakes"]]
+                [f"还有重说：{' / '.join(g)}" for g in proof["leftover_retakes"]] + [f"试听长度和剪辑表差 {proof['length_diff']} 秒"] * (proof["length_diff"] > 0.1)
         die("先听了一遍要出的声音，没过：" + "；".join(lines), "这一版不出画面（省时间，也不会交出有问题的片）",
             "把这几句告诉学员，确认后改 decisions.json 再出片；proof_v" + str(n) + ".m4a 可以先听")
     if sha(os.path.join(work, "decisions.json")) != proof["decisions_sha256"] or sha(src) != meta["sha256"]:
         die("验声之后剪辑决定或原片又变了", "通行证作废", "重新跑 render")
-    ffmpeg_cut(src, rngs, out, bool(v), speed, fps)
+    if v:
+        ffmpeg_cut(src, rngs, out, True, speed, fps)
+    else:
+        audio_cut(src, rngs, out, speed)
     removed, at, t = [], [], 0.0
     for k, d in enumerate(items):
         p = by_id[d["id"]]
@@ -622,8 +676,10 @@ def render(work, speed=None):
         removed.append([s, e])
         at.append(t)
         t += e - s + REEL_GAP
-    rem_out = os.path.join(work, f"removed_v{n}.mp4")
-    if removed:
+    rem_out = os.path.join(work, f"removed_v{n}.{ext}")
+    if removed and not v:
+        audio_cut(src, removed, rem_out, gap=REEL_GAP)
+    elif removed:
         labels = [f"第 {k} 条 · 原片 {int(by_id[d['id']]['s']) // 60}:{int(by_id[d['id']]['s']) % 60:02d}"
                   for k, d in enumerate(items, 1)]
         ffmpeg_cut(src, removed, rem_out, bool(v), 1.0, fps, gap=REEL_GAP, size=size, labels=labels)
@@ -643,7 +699,7 @@ def render(work, speed=None):
     with open(os.path.join(work, f"report_v{n}.md"), "w", encoding="utf-8") as f:
         f.write(f"# 粗剪报告 第 {n} 版\n\n- 原片：没动过（{os.path.basename(src)}）\n"
                 f"- 时长：{meta['duration']:.0f} 秒 → {new_dur:.0f} 秒" + (f"（整体加快到 {speed} 倍）" if speed != 1.0 else "") + "\n"
-                f"- 剪好的：cut_v{n}.mp4　　剪掉的部分合在一起：{'removed_v' + str(n) + '.mp4（每条顶上写着第几条、原片第几秒，条与条之间有一小段黑屏）' if removed else '没有'}\n"
+                f"- 剪好的：{os.path.basename(out)}　　剪掉的部分合在一起：{os.path.basename(rem_out) + ('（每条顶上写着第几条、原片第几秒，条与条之间有一小段黑屏）' if v else '（按编号顺序，条与条之间空 0.4 秒）') if removed else '没有'}\n"
                 f"- 开头钩子：{('把「' + hook_txt + '」提到了最前面') if hook_txt else '没有挪'}\n"
                 f"- 停顿：原本不长的停顿都留着，长停顿压到约 {LEAD + TAIL:.1f} 秒，不会像机关枪\n"
                 + "".join(f"- ⚠ 第 {x['at']:.0f} 秒后有约 {x['len']} 秒的声音没认出字，原样留着了，请听一下\n" for x in vg)
@@ -688,19 +744,20 @@ def scan(cand, drop, words, keep_repeats=()):
 def check(work, version=None):
     work = os.path.abspath(work)
     n = version or next_version(work) - 1
-    out = os.path.join(work, f"cut_v{n}.mp4")
-    if not os.path.exists(out):
-        die(f"找不到 cut_v{n}.mp4", "没有成片可查", "先跑 render")
+    out = cut_file(work, n)
+    if not out:
+        die(f"找不到第 {n} 版成片（cut_v{n}）", "没有成片可查", "先跑 render")
     cand = json.load(open(os.path.join(work, "candidates.json"), encoding="utf-8"))
     dp = os.path.join(work, f"decisions_v{n}.json")  # 查哪一版就对哪一版的决定，撤销过也不对错账
     dec = json.load(open(dp if os.path.exists(dp) else os.path.join(work, "decisions.json"), encoding="utf-8"))
     drop = {d["id"] if isinstance(d, dict) else d for d in dec.get("drop", [])}
     _, words = transcribe(out, os.path.join(work, f"check_v{n}"), cand["meta"].get("model", "apple"))
-    res = {"version": n, **scan(cand, drop, words, dec.get("keep_repeats", []))}
+    rp = os.path.join(work, f"cut_v{n}.ranges.json")
+    safe = inside(cand["phrases"], json.load(open(rp))["ranges"]) if os.path.exists(rp) else set()
+    res = {"version": n, **scan(cand, drop | safe | set(dec.get("heard_ok", [])), words, dec.get("keep_repeats", []))}
     info = probe(out)
     durs = {s["codec_type"]: float(s.get("duration") or 0) for s in info["streams"]}
     res["av_length_diff"] = round(abs(durs.get("video", durs.get("audio", 0)) - durs.get("audio", 0)), 3)
-    rp = os.path.join(work, f"cut_v{n}.ranges.json")
     if os.path.exists(rp) and "video" in durs:
         rr = json.load(open(rp))
         res["lip_sync"] = (sync_check(out, cand["meta"]["source"], rr["ranges"], rr["fps"]) if rr["speed"] == 1.0
@@ -719,6 +776,7 @@ def main():
     a.add_argument("--model", default="apple")
     b = sp.add_parser("analyze"); b.add_argument("work")
     c = sp.add_parser("render"); c.add_argument("work"); c.add_argument("--speed", type=float)
+    c.add_argument("--audio-format", choices=["m4a", "wav", "mp3"], help="纯音频输入时成片格式，默认 m4a")
     d = sp.add_parser("check"); d.add_argument("work"); d.add_argument("--version", type=int)
     u = sp.add_parser("undo"); u.add_argument("work"); u.add_argument("numbers", type=int, nargs="+")
     ar = ap.parse_args()
@@ -731,7 +789,7 @@ def main():
                           "ask_short": len(c["short_lines"]), "voiced_gaps": len(c["voiced_gaps"]),
                           "warnings": c["meta"]["warnings"]}, ensure_ascii=False))
     elif ar.cmd == "render":
-        render(ar.work, ar.speed)
+        render(ar.work, ar.speed, ar.audio_format)
     elif ar.cmd == "undo":
         undo(ar.work, ar.numbers)
     else:

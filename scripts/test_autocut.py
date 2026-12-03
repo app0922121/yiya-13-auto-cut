@@ -264,6 +264,17 @@ class AutoCutTest(unittest.TestCase):
         _, tails = autocut.find_retakes(ph)
         self.assertEqual(tails[0]["repeat"], "很简单")
 
+    def test_inside_kept_range_not_rechecked(self):
+        ph = autocut.phrases_from(words(("开头这一句", 0.5, 2.0, "。"), ("被删的这一句", 2.6, 4.0, "。"), ("后面这一句", 4.6, 6.0, "。"),
+                                        ("最后这一句", 6.6, 8.0, "。")))
+        rngs = [[0.38, 2.2], [4.48, 8.5]]
+        # 只有整句（前后各 0.35 秒）都在保留区间里、离剪点远的句子算「原样拷贝」；挨着剪点的照旧要回查
+        self.assertEqual(autocut.inside(ph, rngs), {"p04"})
+        cand = {"phrases": ph}
+        heard = words(("开头这一句", 0.5, 2.0, "。"), ("后面这一句", 2.6, 4.0, "。"), ("最后这一局", 4.6, 6.0, "。"))
+        self.assertTrue(autocut.scan(cand, {"p02"} | autocut.inside(ph, rngs), heard)["pass"])  # 识别前后不一致不拦
+        self.assertFalse(autocut.scan(cand, {"p02"} | autocut.inside(ph, rngs), heard[:5])["pass"])  # 剪点旁的句子丢了照样拦
+
     def test_snap_only_shrinks(self):
         r = autocut.snap([[0.4, 2.3], [5.2, 8.36]], [(1.9, 5.5)])
         self.assertAlmostEqual(r[0][1], 1.9 + autocut.TAIL, places=3)
@@ -296,6 +307,59 @@ class AvSyncTest(unittest.TestCase):
         r = sync_check(self.late, self.src, [[0.0, 3.5]], 30)
         self.assertFalse(r["pass"])
         self.assertGreaterEqual(r["max_ms"], 80)
+
+
+@unittest.skipUnless(autocut.shutil.which("ffmpeg"), "需要 ffmpeg")
+class AudioOnlyTest(unittest.TestCase):
+    """1.2.0：纯音频进、音频出；剪点 15ms 等功率交叉淡化（不再各自淡到零出现「掉坑」）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import subprocess
+        cls.d = tempfile.mkdtemp()
+        cls.src = os.path.join(cls.d, "noise.wav")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=4:c=pink:a=0.3:r=48000",
+                        "-ac", "1", cls.src], check=True)
+
+    def _pcm(self, path):
+        import array
+        import wave
+        with wave.open(path) as w:
+            return array.array("h", w.readframes(w.getnframes())), w.getframerate()
+
+    def test_crossfade_keeps_length_and_no_dip(self):
+        from avsync import audio_cut
+        out = os.path.join(self.d, "cut.wav")
+        audio_cut(self.src, [[0.0, 1.0], [2.0, 3.0]], out)
+        pcm, sr = self._pcm(out)
+        self.assertAlmostEqual(len(pcm) / sr, 2.0, delta=0.002)  # 交叉淡化不改总时长
+
+        def rms(a, b):
+            seg = pcm[a:b]
+            return (sum(x * x for x in seg) / len(seg)) ** 0.5
+        win = int(0.005 * sr)
+        steady = rms(int(0.3 * sr), int(0.7 * sr))
+        around = min(rms(i, i + win) for i in range(int(0.98 * sr), int(1.02 * sr), win))
+        self.assertGreater(around, steady * 0.5)  # 剪点附近没有「掉坑」（旧做法 30ms 淡到零会掉到接近 0）
+
+    def test_removed_reel_has_gaps(self):
+        from avsync import audio_cut
+        out = os.path.join(self.d, "removed.wav")
+        audio_cut(self.src, [[0.0, 0.5], [1.0, 1.5]], out, gap=0.4)
+        pcm, sr = self._pcm(out)
+        self.assertAlmostEqual(len(pcm) / sr, 1.4, delta=0.002)
+        mid = pcm[int(0.55 * sr):int(0.85 * sr)]
+        self.assertEqual(max(abs(x) for x in mid), 0)
+
+    def test_m4a_output_and_version_finder(self):
+        from avsync import audio_cut
+        w = tempfile.mkdtemp()
+        audio_cut(self.src, [[0.0, 1.0]], os.path.join(w, "cut_v1.m4a"))
+        open(os.path.join(w, "cut_v2.wav"), "wb").close()
+        self.assertEqual(autocut.cut_file(w, 1), os.path.join(w, "cut_v1.m4a"))
+        self.assertEqual(autocut.next_version(w), 3)  # 音频成片也算版本，不会覆盖
+        info = autocut.probe(os.path.join(w, "cut_v1.m4a"))
+        self.assertIsNone(autocut.vstream(info))  # 纯音频出音频，不是 mp4 视频
 
 
 if __name__ == "__main__":
