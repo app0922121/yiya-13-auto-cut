@@ -280,6 +280,46 @@ class AutoCutTest(unittest.TestCase):
         self.assertAlmostEqual(r[0][1], 1.9 + autocut.TAIL, places=3)
         self.assertAlmostEqual(r[1][0], 5.5 - autocut.LEAD, places=3)
 
+    def test_snap_never_eats_kept_words(self):
+        # 2026-12-04 专业审 P0：句尾轻读的字被当成静音，段尾收到「静音开始＋0.2 秒」，吃掉了字
+        ph = autocut.phrases_from(words(("包括手机和平板电脑这个视频", 160.0, 170.19, "。"), ("这个也是", 170.77, 171.4, "")))
+        r = autocut.snap([[159.88, 170.39], [170.65, 171.6]], [(169.77, 170.96)], ph)
+        self.assertGreaterEqual(r[0][1], 170.19 + autocut.WORD_PAD - 1e-6)  # 不收进「视频」
+        self.assertLessEqual(r[0][1], 170.39)  # 仍然只往里收
+        self.assertAlmostEqual(autocut.snap([[0.4, 2.3]], [(1.9, 5.5)], [{"s": 0.5, "e": 1.5}])[0][1], 1.9 + autocut.TAIL, places=3)
+
+
+@unittest.skipUnless(autocut.shutil.which("ffmpeg"), "需要 ffmpeg")
+class AdaptiveSilenceTest(unittest.TestCase):
+    """静音门槛按素材自适应：正常音量的素材仍是 -35；整体很轻的声音门槛跟着降，轻读的尾巴不被当静音。"""
+
+    def make(self, path, loud_db, tail_db):
+        import subprocess
+        a, t = 10 ** (loud_db / 20), 10 ** (tail_db / 20)
+        expr = f"if(lt(t,2),{a}*sin(2*PI*220*t),if(lt(t,2.6),{t}*sin(2*PI*220*t),if(lt(t,3.6),0,{a}*sin(2*PI*220*t))))"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", f"aevalsrc=exprs='{expr}':s=48000:d=6", path], check=True)
+
+    def test_normal_level_keeps_old_threshold(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "n.wav")
+        self.make(p, -12, -40)
+        self.assertEqual(autocut.silences.__module__, "avsync")
+        from avsync import silence_db
+        self.assertEqual(silence_db(p), -35.0)
+
+    def test_quiet_recording_tail_not_silence(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "q.wav")
+        self.make(p, -28, -46)  # 整体很轻（像降噪后 -30 LUFS 的播客），句尾比说话声低 18 dB
+        from avsync import silence_db
+        thr = silence_db(p)
+        self.assertLess(thr, -42.0)
+        sil = autocut.silences(p)
+        self.assertFalse(any(a < 2.4 and b > 2.2 for a, b in sil), sil)  # 2.0–2.6 秒的轻尾巴不算静音
+        self.assertTrue(any(a <= 2.7 and b >= 3.5 for a, b in sil), sil)  # 真静音还在
+        old = autocut.silences(p, "-35dB")
+        self.assertTrue(any(a < 2.4 and b > 2.2 for a, b in old), old)  # 旧的固定 -35 会把尾巴当静音（复现）
+
 
 @unittest.skipUnless(autocut.shutil.which("ffmpeg"), "需要 ffmpeg")
 class AvSyncTest(unittest.TestCase):

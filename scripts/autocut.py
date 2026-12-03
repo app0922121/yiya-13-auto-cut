@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from avsync import audio_cut, sync_check  # noqa: E402
+from avsync import audio_cut, silences, sync_check, voiced_len  # noqa: E402,F401  （静音门槛按素材自适应，见 avsync.silence_db）
 
 PUNCT_END = set("。？！?!")
 PUNCT_ALL = set("，,。？！?!、；;：:…")
@@ -42,6 +42,7 @@ PAUSE_COURSE = 0.5     # 课稿 L2351：停顿超过 0.5 秒要处理
 PAUSE_TARGET = 0.40    # 原本不超过约 0.4 秒的自然停顿原样保留
 LEAD, TAIL = 0.12, 0.20  # 更长的停顿压到 开口前 0.12 + 说完后 0.20 ≈ 0.32 秒（不删光，也不吃字）
 VOICED_MIN = 0.15      # 两句之间有超过此长度的声音却没识别出字：不压，请学员听
+WORD_PAD = 0.08        # snap 往里收时离段里保留的字至少 80 毫秒（2026-12-04：句尾轻读的「视频」被收掉过）
 FADE = 0.03
 EXTS = ("mp4", "m4a", "wav", "mp3")  # 成片可能的扩展名：视频 mp4，纯音频按 --audio-format
 REEL_GAP = 0.4         # 「剪掉的部分」合集里每条之间的黑场
@@ -201,7 +202,7 @@ def whisper_chunked(src, raw, lang, dur, warn, chunk=60.0):
             todo[:0] = [[a, (a + b) / 2], [(a + b) / 2, b]]
             continue
         if r.returncode:
-            warn.append(f"第 {a:.0f}–{b:.0f} 秒识别器崩溃，只认出一部分：这一段的判断不全，请重点听")
+            warn.append(f"第 {a:.0f}–{b:.0f} 秒机器没听全（只认出一部分字），这一段请你重点听")
         out += [{**w, "start": w["start"] + a * 1000, "end": w["end"] + a * 1000} for w in best]
     [os.remove(f) for f in (raw + ".part", raw + ".part.wav") if os.path.exists(f)]
     with open(raw, "w", encoding="utf-8") as f:
@@ -314,22 +315,6 @@ def find_fillers(ph, trust_punct=True, keep_words=()):
         else:
             drop.append({"id": p["id"], "text": p["text"], "why": "一声短的嗯呃（识别成了字）"})
     return drop, ask
-
-
-def silences(src, noise="-35dB", min_d=0.15):
-    """用声音能量实测静音区间（识别给的字尾时间常比真实声音晚，也会漏认字）。"""
-    r = run(["ffmpeg", "-nostdin", "-hide_banner", "-i", src, "-af", f"silencedetect=noise={noise}:d={min_d}", "-f", "null", "-"])
-    st = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", r.stderr)]
-    en = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
-    if len(en) < len(st):
-        en.append(float("inf"))
-    return list(zip(st, en))
-
-
-def voiced_len(a, b, sil):
-    """区间 [a, b] 里不是静音的长度。"""
-    quiet = sum(max(0.0, min(b, y) - max(a, x)) for x, y in sil)
-    return max(0.0, (b - a) - quiet)
 
 
 def plan_sha(ph):
@@ -451,8 +436,7 @@ def next_version(work):
 
 
 def inside(ph, rngs, edge=0.35):
-    """整句（前后再各留 edge 秒）都落在同一个保留区间里的句子：声音原样拷贝，剪辑吃不掉它；
-    回查时这类句子听写不一样只算识别前后不一致（真人素材常见），不当「该留的不见了」。"""
+    """整句（前后再各留 edge 秒）都落在同一个保留区间里的句子：声音原样拷贝，剪辑吃不掉它；回查时这类句子听写不一样只算识别前后不一致（真人素材常见），不当「该留的不见了」。"""
     return {p["id"] for p in ph if any(a <= p["s"] - edge and p["e"] + edge <= b for a, b in rngs)}
 
 
@@ -460,13 +444,15 @@ def cut_file(work, n):
     return next((os.path.join(work, f"cut_v{n}.{x}") for x in EXTS if os.path.exists(os.path.join(work, f"cut_v{n}.{x}"))), None)
 
 
-def snap(rngs, sil, lead=LEAD, tail=TAIL):
-    """段尾落在静音里就收到静音开始后 tail 秒，段首同理；只往里收，不往外放。"""
+def snap(rngs, sil, ph=(), lead=LEAD, tail=TAIL):
+    """段尾落在静音里就收到静音开始后 tail 秒，段首同理；只往里收，不往外放。段尾不收进段里最后一句的字（ph，留 WORD_PAD）；
+    段首不设此限：识别的字头时间普遍偏早（合成样片实测早 0.1–0.2 秒），按它限会把开口前的停顿留长，段首靠剪点对字检查兜底。"""
     out = []
     for s, e in rngs:
+        e_min = max([p["e"] + WORD_PAD for p in ph if s - 0.01 <= p["s"] and p["e"] <= e + 0.01] + [s])
         for a, b in sil:
             if a < e <= b + 0.01 and a > s:
-                e = min(e, a + tail)
+                e = min(e, max(a + tail, e_min))
             if a - 0.01 <= s < b and b < e:
                 s = max(s, b - lead)
         out.append([round(s, 3), round(e, 3)])
@@ -631,7 +617,7 @@ def render(work, speed=None, audio_format=None):
     speed = float(speed or dec.get("speed") or 1.0)
     voiced = {v["before"] for v in cand.get("voiced_gaps", [])}
     rngs = ranges_for(ph, drop, set(dec.get("keep_pause", [])), meta["duration"], hook, voiced)
-    rngs = snap(rngs, silences(src))
+    rngs = snap(rngs, silences(src), ph)
     if not rngs:
         die("删到一句都不剩了", "出不了片", "检查 decisions.json 的 drop 是不是把所有句子都删了")
     info = probe(src)

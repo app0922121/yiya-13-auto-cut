@@ -31,7 +31,7 @@ python3 -I scripts/autocut.py analyze <工作目录>
 python3 -I scripts/autocut.py render <工作目录>      # 需要先由模型或你写好 decisions.json
 python3 -I scripts/autocut.py check <工作目录>
 python3 -I scripts/autocut.py undo <工作目录> 3
-python3 -I scripts/test_autocut.py                   # 34 条测试
+python3 -I scripts/test_autocut.py                   # 37 条测试
 ```
 
 ## 局限（照实说）

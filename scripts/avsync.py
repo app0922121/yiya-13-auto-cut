@@ -1,15 +1,60 @@
 #!/usr/bin/env python3
 """声画工具（yiya-13-auto-cut 用）：① 口型同步实测：成片里抽几个点，声音和画面各自对到原片，看偏移差多少，
-画面测量精度约一帧，门槛默认 40 毫秒；② 纯音频剪辑拼接：剪点 15ms 等功率交叉淡化（audio_cut）。只用标准库＋ffmpeg。"""
+画面测量精度约一帧，门槛默认 40 毫秒；② 纯音频剪辑拼接：剪点 15ms 等功率交叉淡化（audio_cut）；
+③ 静音区间（silences）：门槛按素材自适应（silence_db）。只用标准库＋ffmpeg。"""
 import array
 import json
 import math
 import os
+import re
 import subprocess
 import wave
 
 XFADE = 0.015  # 纯音频剪点：两段各借 7.5ms 做等功率交叉淡化（10–20ms，不再淡到零，听不到「掉坑」）
 FADE = 0.03    # 「剪掉的部分」合集里每段首尾淡到零
+# 静音门槛（silence_db）。旧版固定 -35 dB，是按正常音量的口播定的：合成样片说话声（50ms 窗 RMS 的 75 分位）约 -16 dB，
+# -35 正好在说话声以下约 18 dB。2026-12-04 专业审实测：降噪后的播客整体只有约 -30 LUFS（说话声 75 分位 -28.7 dB），
+# -35 只比说话声低 6 dB，句尾轻读的「视频」被当成静音剪掉了。所以改成相对门槛：
+SIL_CAP = -35.0          # 上限：任何素材都不比旧版更「敢判静音」（正常音量的素材结果和旧版一样）
+SIL_BELOW_SPEECH = 18.0  # 门槛在说话声以下 18 dB（沿用旧 -35 对正常素材的距离）
+SIL_ABOVE_FLOOR = 6.0    # 底噪大时至少高出底噪（10 分位）6 dB，让底噪本身还算静音……
+SIL_SPEECH_MIN = 12.0    # ……但离说话声不能近于 12 dB（宁可少判静音，也不吃字）
+
+
+def window_rms(path, win=0.05):
+    """每 win 秒一个 RMS（dBFS），单声道 48k。完全无声记 -120。"""
+    n = int(48000 * win)
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", path, "-vn", "-af",
+                        f"aresample=48000,aformat=channel_layouts=mono,asetnsamples=n={n}:p=0,astats=metadata=1:reset=1,"
+                        "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-", "-f", "null", "-"], capture_output=True, text=True)
+    vals = re.findall(r"RMS_level=(-?[\d.]+|-?inf)", r.stdout)
+    return [-120.0 if "inf" in v else max(-120.0, float(v)) for v in vals]
+
+
+def silence_db(path):
+    """静音门槛（dB）：min(SIL_CAP, max(说话声−18, min(底噪＋6, 说话声−12)))。说话声＝50ms 窗 RMS 的 75 分位，底噪＝10 分位。"""
+    w = sorted(window_rms(path))
+    if not w:
+        return SIL_CAP
+    speech, floor = w[int(len(w) * 0.75)], w[int(len(w) * 0.10)]
+    return round(min(SIL_CAP, max(speech - SIL_BELOW_SPEECH, min(floor + SIL_ABOVE_FLOOR, speech - SIL_SPEECH_MIN))), 1)
+
+
+def silences(src, noise=None, min_d=0.15):
+    """用声音能量实测静音区间（识别给的字尾时间常比真实声音晚，也会漏认字）。noise 不给就按素材自适应（silence_db）。"""
+    noise = noise or f"{silence_db(src)}dB"
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", src, "-af", f"silencedetect=noise={noise}:d={min_d}",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    st = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", r.stderr)]
+    en = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
+    if len(en) < len(st):
+        en.append(float("inf"))
+    return list(zip([max(0.0, s) for s in st], en))
+
+
+def voiced_len(a, b, sil):
+    """区间 [a, b] 里不是静音的长度。"""
+    return max(0.0, (b - a) - sum(max(0.0, min(b, y) - max(a, x)) for x, y in sil))
 
 
 def _die(problem, effect, fix):
